@@ -390,6 +390,10 @@
 
   const DB_NAME = 'notes_s12_v1', PAGE_W = 794, PAGE_H = 1123;
   const TR_CACHE_KEY = 'notes_tr_cache_v2';
+  const safeStorageGet = key => { try { return localStorage.getItem(key); } catch { return null; } };
+  const safeStorageSet = (key, value) => { try { localStorage.setItem(key, value); } catch {} };
+  if (window.pdfjsLib) window.pdfjsLib.GlobalWorkerOptions.workerSrc =
+    'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
   let db = null, pageObserver = null, saveTimer = null, timerInterval = null, timerSeconds = 1500;
   let pdfDocs = new Map(), pageCanvases = new Map();
   let mediaRecorder = null, audioChunks = [], isRecording = false, recStartPage = 0;
@@ -398,7 +402,7 @@
   let state = {
     folders: [{ id: 'general', name: 'عام' }],
     notes: [], activeFolder: 'all', activeNote: null,
-    theme: localStorage.getItem('notes_theme') || 'light',
+    theme: safeStorageGet('notes_theme') || 'light',
     tool: 'pen', color: '#0f172a', size: 4, zoom: 1,
     readOnly: false, allTapesRevealed: false,
     trDir: 'en|ar', lastTrRect: null, activePageIndex: 0, rulerAngle: 0
@@ -418,16 +422,38 @@
       r.onerror = () => rej(r.error);
     });
   }
-  const idbGetAll = s => new Promise(res => { const r = db.transaction(s,'readonly').objectStore(s).getAll(); r.onsuccess=()=>res(r.result||[]); r.onerror=()=>res([]); });
-  const idbGet = (s,k) => new Promise(res => { const r = db.transaction(s,'readonly').objectStore(s).get(k); r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null); });
-  const idbPut = (s,v) => new Promise(res => { const tx = db.transaction(s,'readwrite'); tx.objectStore(s).put(v); tx.oncomplete=()=>res(); });
+  const idbGetAll = s => new Promise(res => {
+    if (!db) { res([]); return; }
+    try {
+      const r = db.transaction(s,'readonly').objectStore(s).getAll();
+      r.onsuccess=()=>res(r.result||[]);
+      r.onerror=()=>res([]);
+    } catch { res([]); }
+  });
+  const idbGet = (s,k) => new Promise(res => {
+    if (!db) { res(null); return; }
+    try {
+      const r = db.transaction(s,'readonly').objectStore(s).get(k);
+      r.onsuccess=()=>res(r.result||null);
+      r.onerror=()=>res(null);
+    } catch { res(null); }
+  });
+  const idbPut = (s,v) => new Promise(res => {
+    if (!db) { res(false); return; }
+    try {
+      const tx = db.transaction(s,'readwrite');
+      tx.objectStore(s).put(v);
+      tx.oncomplete=()=>res(true);
+      tx.onerror=()=>res(false);
+    } catch { res(false); }
+  });
   const idbDel = (s,k) => new Promise(res => { const tx = db.transaction(s,'readwrite'); tx.objectStore(s).delete(k); tx.oncomplete=()=>res(); });
   const scheduleSave = () => { if (!state.activeNote) return; state.activeNote.updatedAt = Date.now(); clearTimeout(saveTimer); saveTimer = setTimeout(() => idbPut('notes', state.activeNote), 300); };
   const esc = s => String(s).replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 
   // --- Theme ---
   function applyTheme(t) {
-    state.theme = t; document.documentElement.setAttribute('data-theme', t); localStorage.setItem('notes_theme', t);
+    state.theme = t; document.documentElement.setAttribute('data-theme', t); safeStorageSet('notes_theme', t);
     if (state.activeNote) state.activeNote.pages.forEach(p => { drawBg(p); drawInk(p); });
   }
   const cycleTheme = () => { const o = ['light','paper','dark']; applyTheme(o[(o.indexOf(state.theme)+1)%o.length]); };
@@ -852,10 +878,26 @@
     };
     document.getElementById('import-backup-btn').onclick = () => document.getElementById('import-backup-file').click();
     document.getElementById('import-backup-file').onchange = async e => {
-      const f=e.target.files[0]; if(!f)return; const d=JSON.parse(await f.text());
-      if(d.folders){state.folders=d.folders;await idbPut('meta',{key:'folders',value:d.folders});}
-      if(d.notes){for(const n of d.notes)await idbPut('notes',n);state.notes=await idbGetAll('notes');}
-      renderFolders(); renderGrid();
+      const f=e.target.files[0]; if(!f)return;
+      try {
+        const d=JSON.parse(await f.text());
+        if(!d || typeof d !== 'object') throw new Error('invalid backup');
+        if(Array.isArray(d.folders)){
+          state.folders=d.folders.filter(x=>x&&typeof x.id==='string'&&typeof x.name==='string');
+          await idbPut('meta',{key:'folders',value:state.folders});
+        }
+        if(Array.isArray(d.notes)){
+          const validNotes=d.notes.filter(n=>n&&typeof n.id==='string'&&Array.isArray(n.pages));
+          for(const n of validNotes) await idbPut('notes',n);
+          state.notes=await idbGetAll('notes');
+        }
+        renderFolders(); renderGrid();
+        alert('تم استيراد النسخة الاحتياطية');
+      } catch {
+        alert('تعذّر استيراد الملف. تأكد أن الملف نسخة احتياطية صالحة');
+      } finally {
+        e.target.value='';
+      }
     };
     document.getElementById('import-pdf-dash-btn').onclick = () => document.getElementById('import-pdf-file').click();
     document.getElementById('import-pdf-file').onchange = async e => {
@@ -933,10 +975,15 @@
 
   async function init() {
     applyTheme(state.theme);
-    db = await openDB();
-    const fm = await idbGet('meta','folders');
-    if (fm?.value?.length) state.folders = fm.value;
-    state.notes = await idbGetAll('notes');
+    try {
+      db = await openDB();
+      const fm = await idbGet('meta','folders');
+      if (fm?.value?.length) state.folders = fm.value;
+      state.notes = await idbGetAll('notes');
+    } catch {
+      alert('تعذّر فتح مساحة التخزين');
+      state.notes=[];
+    }
     renderFolders(); renderGrid(); bind(); initToolbarDrag();
   }
   init();
